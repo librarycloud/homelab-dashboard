@@ -554,6 +554,23 @@ const passwordChangeLimiter = rateLimit({
   message: { message: '密码修改请求过于频繁，请稍后再试' }
 })
 
+const apiLimiter = rateLimit({
+  windowMs: positiveInteger(process.env.API_RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000),
+  limit: positiveInteger(process.env.API_RATE_LIMIT_MAX, 1000),
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { message: '请求过于频繁，请稍后再试' }
+})
+
+const spaFallbackLimiter = rateLimit({
+  windowMs: positiveInteger(process.env.SPA_RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000),
+  limit: positiveInteger(process.env.SPA_RATE_LIMIT_MAX, 600),
+  standardHeaders: 'draft-8',
+  legacyHeaders: false
+})
+
+app.use('/api', apiLimiter)
+
 app.post('/api/auth/login', loginLimiter, async (req, res) => {
   const username = typeof req.body?.username === 'string' ? req.body.username.trim() : ''
   if (!process.env.ADMIN_USERNAME || !adminPassword) {
@@ -616,8 +633,7 @@ app.post('/api/notifications/test', requireAuth, async (req, res) => {
     const currentSettings = await readSettings()
     const botToken = req.body?.botToken || currentSettings.telegram?.botToken
     const chatId = req.body?.chatId || currentSettings.telegram?.chatId
-    const apiBase = req.body?.apiBase || process.env.TELEGRAM_API_BASE
-    const result = await sendTestMessage({ botToken, chatId, apiBase })
+    const result = await sendTestMessage({ botToken, chatId })
     res.json(result)
   } catch (error) {
     res.status(400).json({ message: error.message || '发送测试消息失败' })
@@ -931,7 +947,7 @@ app.get('/api/domains/dict', requireAuth, async (req, res) => {
 
 app.put('/api/domains/dict', requireAuth, async (req, res) => {
   try {
-    const { registrars, dnsProviders } = req.body
+    const { registrars, dnsProviders } = req.body || {}
     await saveDicts(registrars || [], dnsProviders || [])
     res.json({ success: true })
   } catch (error) {
@@ -942,7 +958,7 @@ app.put('/api/domains/dict', requireAuth, async (req, res) => {
 
 app.put('/api/domains/categories/rename', requireAuth, async (req, res) => {
   try {
-    const { oldName, newName } = req.body
+    const { oldName, newName } = req.body || {}
     if (!oldName || !newName) return res.status(400).json({ message: 'Missing parameters' })
     await query('UPDATE domains SET category = ? WHERE category = ?', [newName, oldName])
     res.json({ success: true })
@@ -954,7 +970,7 @@ app.put('/api/domains/categories/rename', requireAuth, async (req, res) => {
 
 app.post('/api/domains/categories/delete', requireAuth, async (req, res) => {
   try {
-    const { name } = req.body
+    const { name } = req.body || {}
     if (!name) return res.status(400).json({ message: 'Missing parameters' })
     await query('UPDATE domains SET category = NULL WHERE category = ?', [name])
     res.json({ success: true })
@@ -1222,7 +1238,7 @@ app.post('/api/reminders/reorder', requireAuth, async (req, res) => {
 })
 
 app.use(express.static(clientDist))
-app.get('*', (_req, res, next) => {
+app.get('/{*path}', spaFallbackLimiter, (_req, res, next) => {
   res.sendFile(clientIndexPath, (error) => {
     if (!error) return
     if (error.code === 'ENOENT') return res.status(404).send('Dashboard client is not built')

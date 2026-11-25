@@ -1,5 +1,23 @@
 import axios from 'axios'
 
+function normalizeTelegramApiBase(rawBase) {
+  const value = String(rawBase || 'https://api.telegram.org').trim()
+  let parsed
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error('Telegram API Base URL 格式无效')
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Telegram API Base URL 仅支持 HTTP/HTTPS 协议')
+  }
+  let pathname = parsed.pathname
+  while (pathname.endsWith('/')) {
+    pathname = pathname.slice(0, -1)
+  }
+  return `${parsed.origin}${pathname}`
+}
+
 /**
  * Send a message via Telegram Bot API
  * @param {Object} options
@@ -7,7 +25,6 @@ import axios from 'axios'
  * @param {string|number} options.chatId Target chat ID or channel username
  * @param {string} options.text Message text
  * @param {string} [options.parseMode='HTML'] 'HTML' or 'MarkdownV2' or 'Markdown'
- * @param {string} [options.apiBase] Base URL for Telegram API
  * @param {boolean} [options.disableWebPagePreview=true]
  * @returns {Promise<Object>} Telegram API response data
  */
@@ -16,15 +33,17 @@ export async function sendTelegramMessage({
   chatId,
   text,
   parseMode = 'HTML',
-  apiBase,
   disableWebPagePreview = true
 } = {}) {
   const token = (botToken || process.env.TELEGRAM_BOT_TOKEN || '').trim()
   const chat = (chatId || process.env.TELEGRAM_CHAT_ID || '').toString().trim()
-  const base = (apiBase || process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '')
+  const base = normalizeTelegramApiBase(process.env.TELEGRAM_API_BASE)
 
   if (!token) {
     throw new Error('Telegram Bot Token 未配置')
+  }
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(token)) {
+    throw new Error('Telegram Bot Token 格式无效')
   }
   if (!chat) {
     throw new Error('Telegram Chat ID 未配置')

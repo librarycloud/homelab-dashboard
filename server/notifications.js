@@ -7,6 +7,21 @@ function escapeHtml(text) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function safeHttpUrl(rawUrl) {
+  if (!rawUrl) return ''
+  try {
+    const parsed = new URL(String(rawUrl).trim())
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href
+    }
+  } catch {
+    return ''
+  }
+  return ''
 }
 
 /**
@@ -397,16 +412,16 @@ export async function checkAndSendReminders(settings) {
     if (r.description) {
       content += `<b>事项说明:</b> ${escapeHtml(r.description)}\n`
     }
-    if (r.action_url) {
-      content += `\n🔗 <a href="${escapeHtml(r.action_url)}">${escapeHtml(r.action_label || '立即前往处理')}</a>`
+    const actionUrl = safeHttpUrl(r.action_url)
+    if (actionUrl) {
+      content += `\n🔗 <a href="${escapeHtml(actionUrl)}">${escapeHtml(r.action_label || '立即前往处理')}</a>`
     }
 
     try {
       await sendTelegramMessage({
         botToken: config.botToken,
         chatId: config.chatId,
-        text: content,
-        apiBase: config.apiBase
+        text: content
       })
       await recordNotificationLog({
         channel: 'telegram',
@@ -494,16 +509,16 @@ export async function checkAndSendDomainAlerts(settings) {
     if (d.registrar_name) {
       content += `<b>注册厂商:</b> ${escapeHtml(d.registrar_name)}\n`
     }
-    if (d.registrar_url) {
-      content += `\n🔗 <a href="${escapeHtml(d.registrar_url)}">前往域名注册商续费</a>`
+    const registrarUrl = safeHttpUrl(d.registrar_url)
+    if (registrarUrl) {
+      content += `\n🔗 <a href="${escapeHtml(registrarUrl)}">前往域名注册商续费</a>`
     }
 
     try {
       await sendTelegramMessage({
         botToken: config.botToken,
         chatId: config.chatId,
-        text: content,
-        apiBase: config.apiBase
+        text: content
       })
       await recordNotificationLog({
         channel: 'telegram',
@@ -570,7 +585,7 @@ export async function checkAndSendServiceAlerts(settings) {
     if (s.docker_enabled) {
       content += `<b>Docker 状态:</b> ${escapeHtml(s.docker_health || '异常')}\n`
     }
-    const url = s.wan_url || s.lan_url
+    const url = safeHttpUrl(s.wan_url) || safeHttpUrl(s.lan_url)
     if (url) {
       content += `\n🔗 <a href="${escapeHtml(url)}">访问服务</a>`
     }
@@ -579,8 +594,7 @@ export async function checkAndSendServiceAlerts(settings) {
       await sendTelegramMessage({
         botToken: config.botToken,
         chatId: config.chatId,
-        text: content,
-        apiBase: config.apiBase
+        text: content
       })
       await recordNotificationLog({
         channel: 'telegram',
@@ -625,10 +639,9 @@ export async function checkAndSendAllNotifications(settings) {
 /**
  * Send test message to verify Telegram bot setup
  */
-export async function sendTestMessage({ botToken, chatId, apiBase } = {}) {
+export async function sendTestMessage({ botToken, chatId } = {}) {
   const token = (botToken || process.env.TELEGRAM_BOT_TOKEN || '').trim()
   const chat = (chatId || process.env.TELEGRAM_CHAT_ID || '').toString().trim()
-  const base = (apiBase || process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').trim()
 
   if (!token) throw new Error('请输入 Telegram Bot Token')
   if (!chat) throw new Error('请输入 Telegram Chat ID')
@@ -644,8 +657,7 @@ export async function sendTestMessage({ botToken, chatId, apiBase } = {}) {
     await sendTelegramMessage({
       botToken: token,
       chatId: chat,
-      text: content,
-      apiBase: base
+      text: content
     })
 
     await recordNotificationLog({
