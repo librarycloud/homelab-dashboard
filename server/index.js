@@ -7,6 +7,7 @@ import express from 'express'
 import { rateLimit } from 'express-rate-limit'
 import { pool, query, isDbConfigured, missingDbEnv } from './db.js'
 import { checkVersion, refreshServiceStatus, mapConcurrent } from './serviceChecks.js'
+import { listContainers } from './dockerClient.js'
 import { refreshDomainInfo } from './domainChecks.js'
 import { runMigrations } from './migrate.js'
 import { sendTestMessage, getNotificationLogs, checkAndSendAllNotifications } from './notifications.js'
@@ -339,6 +340,7 @@ let lastScheduledVersionCheckAt = 0
 
 async function runScheduledVersionCheck() {
   if (scheduledVersionCheckRunning) return
+  scheduledVersionCheckRunning = true
   try {
     const settings = await readSettings()
     if (!settings.versionChecking) return
@@ -395,17 +397,35 @@ function servicePayload(body) {
 
 const domainColumns = `id, domain_name, category, sort_order, expiration_date, registrar_name, registrar_url, dns_provider_name, dns_provider_url, notes, auto_update, last_check_at, created_at, updated_at`
 
+function normalizeDomainName(raw) {
+  let value = String(raw ?? '').trim().toLowerCase()
+  value = value.replace(/^https?:\/\//i, '').split(/[/?#]/)[0].split(':')[0].replace(/\.+$/, '').trim()
+  return value.slice(0, 255)
+}
+
+function normalizeOptionalText(value, maxLen) {
+  if (value === null || value === undefined) return null
+  const trimmed = String(value).trim()
+  return trimmed ? trimmed.slice(0, maxLen) : null
+}
+
 function domainPayload(body) {
   const payload = {}
-  if (typeof body.domain_name === 'string') payload.domain_name = body.domain_name.trim()
-  if (typeof body.category === 'string') payload.category = body.category.trim() || null
-  if (typeof body.registrar_name === 'string') payload.registrar_name = body.registrar_name.trim() || null
-  if (typeof body.registrar_url === 'string') payload.registrar_url = body.registrar_url.trim() || null
-  if (typeof body.dns_provider_name === 'string') payload.dns_provider_name = body.dns_provider_name.trim() || null
-  if (typeof body.dns_provider_url === 'string') payload.dns_provider_url = body.dns_provider_url.trim() || null
-  if (typeof body.notes === 'string') payload.notes = body.notes.trim() || null
-  if (body.expiration_date) payload.expiration_date = new Date(body.expiration_date)
-  if (body.expiration_date === null) payload.expiration_date = null
+  if (body.domain_name !== undefined) payload.domain_name = normalizeDomainName(body.domain_name)
+  if (body.category !== undefined) payload.category = normalizeOptionalText(body.category, 50)
+  if (body.registrar_name !== undefined) payload.registrar_name = normalizeOptionalText(body.registrar_name, 255)
+  if (body.registrar_url !== undefined) payload.registrar_url = normalizeOptionalText(body.registrar_url, 500)
+  if (body.dns_provider_name !== undefined) payload.dns_provider_name = normalizeOptionalText(body.dns_provider_name, 500)
+  if (body.dns_provider_url !== undefined) payload.dns_provider_url = normalizeOptionalText(body.dns_provider_url, 500)
+  if (body.notes !== undefined) payload.notes = typeof body.notes === 'string' ? body.notes.trim() || null : null
+  if (body.expiration_date !== undefined) {
+    if (!body.expiration_date) {
+      payload.expiration_date = null
+    } else {
+      const parsedDate = new Date(body.expiration_date)
+      if (!Number.isNaN(parsedDate.getTime())) payload.expiration_date = parsedDate
+    }
+  }
   if (body.auto_update !== undefined) payload.auto_update = Boolean(body.auto_update)
   if (body.sort_order !== undefined) {
     const order = Number(body.sort_order)
@@ -816,6 +836,41 @@ app.post('/api/services/refresh', requireAuth, async (_req, res) => {
   }
 })
 
+app.post('/api/services/:id/refresh', requireAuth, async (req, res) => {
+  const id = Number(req.params.id)
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Invalid service ID' })
+
+  try {
+    const rows = await query(`SELECT ${serviceColumns} FROM services WHERE id = ?`, [id])
+    const service = rows[0]
+    if (!service) return res.status(404).json({ message: 'Service not found' })
+
+    const update = await refreshServiceStatus(service)
+    const columns = Object.keys(update)
+    if (columns.length) {
+      await query(`UPDATE services SET ${columns.map((column) => column + ' = ?').join(', ')} WHERE id = ?`, [...columns.map((column) => update[column]), id])
+    }
+    const updatedRows = await query(`SELECT ${serviceColumns} FROM services WHERE id = ?`, [id])
+    res.json(updatedRows[0])
+  } catch (error) {
+    sendDatabaseError(res, error)
+  }
+})
+
+app.get('/api/docker/containers', requireAuth, async (_req, res) => {
+  try {
+    const containers = await listContainers()
+    res.json({ available: true, containers })
+  } catch (error) {
+    res.json({
+      available: false,
+      reason: error.code || 'DOCKER_UNAVAILABLE',
+      message: error.message || '无法连接 Docker 引擎',
+      containers: []
+    })
+  }
+})
+
 app.post('/api/services', requireAuth, async (req, res) => {
   const service = servicePayload(req.body || {})
   if (!service.name) return res.status(400).json({ message: 'Service name is required' })
@@ -935,54 +990,66 @@ app.delete('/api/services/:id', requireAuth, async (req, res) => {
 
 import { getDicts, saveDicts } from './domainChecks.js'
 
+function sanitizeDictRules(rules) {
+  if (!Array.isArray(rules)) return []
+  return rules
+    .map((item) => {
+      const keywords = Array.isArray(item?.keywords)
+        ? item.keywords.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean)
+        : String(item?.keywords || '').split(/[,，]/).map((k) => k.trim().toLowerCase()).filter(Boolean)
+      const url = typeof item?.url === 'string' ? item.url.trim().slice(0, 500) : ''
+      return { keywords: [...new Set(keywords)], url }
+    })
+    .filter((item) => item.keywords.length > 0 && item.url)
+}
+
 app.get('/api/domains/dict', requireAuth, async (req, res) => {
   try {
     const dicts = await getDicts()
     res.json(dicts)
   } catch (error) {
-    console.error(error)
-    res.status(500).json({ message: 'Failed to fetch domain dictionaries' })
+    sendDatabaseError(res, error)
   }
 })
 
 app.put('/api/domains/dict', requireAuth, async (req, res) => {
   try {
     const { registrars, dnsProviders } = req.body || {}
-    await saveDicts(registrars || [], dnsProviders || [])
-    res.json({ success: true })
+    const sanitizedRegistrars = sanitizeDictRules(registrars)
+    const sanitizedDns = sanitizeDictRules(dnsProviders)
+    await saveDicts(sanitizedRegistrars, sanitizedDns)
+    res.json({ success: true, registrars: sanitizedRegistrars, dnsProviders: sanitizedDns })
   } catch (error) {
-    console.error(error)
-    res.status(500).json({ message: 'Failed to save domain dictionaries' })
+    sendDatabaseError(res, error)
   }
 })
 
 app.put('/api/domains/categories/rename', requireAuth, async (req, res) => {
   try {
-    const { oldName, newName } = req.body || {}
-    if (!oldName || !newName) return res.status(400).json({ message: 'Missing parameters' })
+    const oldName = String(req.body?.oldName || '').trim()
+    const newName = String(req.body?.newName || '').trim().slice(0, 50)
+    if (!oldName || !newName) return res.status(400).json({ message: '分类名称不能为空' })
     await query('UPDATE domains SET category = ? WHERE category = ?', [newName, oldName])
     res.json({ success: true })
   } catch (error) {
-    console.error(error)
-    res.status(500).json({ message: 'Failed to rename category' })
+    sendDatabaseError(res, error)
   }
 })
 
 app.post('/api/domains/categories/delete', requireAuth, async (req, res) => {
   try {
-    const { name } = req.body || {}
-    if (!name) return res.status(400).json({ message: 'Missing parameters' })
+    const name = String(req.body?.name || '').trim()
+    if (!name) return res.status(400).json({ message: '分类名称不能为空' })
     await query('UPDATE domains SET category = NULL WHERE category = ?', [name])
     res.json({ success: true })
   } catch (error) {
-    console.error(error)
-    res.status(500).json({ message: 'Failed to delete category' })
+    sendDatabaseError(res, error)
   }
 })
 
 app.get('/api/domains', requireAuth, async (_req, res) => {
   try {
-    const domains = await query(`SELECT ${domainColumns} FROM domains ORDER BY sort_order ASC`)
+    const domains = await query(`SELECT ${domainColumns} FROM domains ORDER BY sort_order ASC, id ASC`)
     res.json(domains)
   } catch (error) {
     if (error.code === 'ER_NO_SUCH_TABLE') return res.json([])
@@ -992,26 +1059,46 @@ app.get('/api/domains', requireAuth, async (_req, res) => {
 
 app.post('/api/domains', requireAuth, async (req, res) => {
   const domain = domainPayload(req.body || {})
-  if (!domain.domain_name) return res.status(400).json({ message: 'Domain name is required' })
+  if (!domain.domain_name || !domain.domain_name.includes('.')) {
+    return res.status(400).json({ message: '请输入有效的域名（例如 example.com）' })
+  }
 
   try {
+    if (domain.sort_order === undefined) {
+      const maxRows = await query('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM domains')
+      domain.sort_order = Number(maxRows[0]?.next_order ?? 0)
+    }
+
     const columns = Object.keys(domain)
     const result = await query(
       `INSERT INTO domains (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`,
       columns.map((column) => domain[column])
     )
     const rows = await query(`SELECT ${domainColumns} FROM domains WHERE id = ?`, [result.insertId])
-    
-    // Auto trigger initial check in background if auto_update is on
+
+    // Auto trigger initial check if auto_update is on; wait up to 5s so UI gets immediate results
     if (domain.auto_update !== false) {
-      refreshDomainInfo(rows[0]).then(async (update) => {
+      const initialRefresh = refreshDomainInfo(rows[0]).then(async (update) => {
+        // Preserve any fields the user explicitly provided on creation
+        for (const field of ['expiration_date', 'registrar_name', 'registrar_url', 'dns_provider_name', 'dns_provider_url']) {
+          if (domain[field] != null) delete update[field]
+        }
         const updateCols = Object.keys(update)
         if (updateCols.length) {
-          await query(`UPDATE domains SET ${updateCols.map((column) => column + ' = ?').join(', ')} WHERE id = ?`, [...updateCols.map((column) => update[column]), result.insertId])
+          await query(
+            `UPDATE domains SET ${updateCols.map((column) => column + ' = ?').join(', ')} WHERE id = ?`,
+            [...updateCols.map((column) => update[column]), result.insertId]
+          )
         }
-      }).catch(console.error)
+      }).catch((err) => {
+        console.error(`Initial domain check failed for ${domain.domain_name}:`, err.message)
+      })
+
+      await Promise.race([initialRefresh, new Promise((resolve) => setTimeout(resolve, 5000))])
+      const updatedRows = await query(`SELECT ${domainColumns} FROM domains WHERE id = ?`, [result.insertId])
+      return res.status(201).json(updatedRows[0] || rows[0])
     }
-    
+
     res.status(201).json(rows[0])
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ message: '域名已存在' })
@@ -1023,6 +1110,9 @@ app.put('/api/domains/:id', requireAuth, async (req, res) => {
   const id = Number(req.params.id)
   const domain = domainPayload(req.body || {})
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Invalid domain ID' })
+  if (domain.domain_name !== undefined && (!domain.domain_name || !domain.domain_name.includes('.'))) {
+    return res.status(400).json({ message: '请输入有效的域名（例如 example.com）' })
+  }
   const columns = Object.keys(domain)
   if (!columns.length) return res.status(400).json({ message: 'No valid fields provided' })
 
@@ -1083,6 +1173,12 @@ app.post('/api/domains/reorder', requireAuth, async (req, res) => {
   let transactionStarted = false
   try {
     connection = await pool.getConnection()
+    const existingRows = await connection.query('SELECT id FROM domains')
+    const existingIds = new Set(existingRows.map((row) => Number(row.id)))
+    if (existingIds.size !== ids.length || ids.some((id) => !existingIds.has(id))) {
+      return res.status(400).json({ message: '排序数据与当前域名列表不一致，请刷新后重试' })
+    }
+
     await connection.beginTransaction()
     transactionStarted = true
     const caseSql = ids.map(() => 'WHEN id = ? THEN ?').join(' ')
@@ -1093,7 +1189,7 @@ app.post('/api/domains/reorder', requireAuth, async (req, res) => {
     )
     await connection.commit()
     transactionStarted = false
-    const domains = await connection.query(`SELECT ${domainColumns} FROM domains ORDER BY sort_order ASC`)
+    const domains = await connection.query(`SELECT ${domainColumns} FROM domains ORDER BY sort_order ASC, id ASC`)
     res.json(domains)
   } catch (error) {
     if (transactionStarted) await connection.rollback().catch(() => {})
@@ -1106,6 +1202,18 @@ app.post('/api/domains/reorder', requireAuth, async (req, res) => {
 // === Reminders API ===
 
 const reminderColumns = `id, title, description, category, recur_type, start_month, start_day, recur_month, recur_day, start_date, due_date, remind_days_before, status, last_completed_cycle, last_completed_at, action_url, action_label, sort_order, created_at, updated_at`
+
+function parseApiDate(raw) {
+  if (!raw) return null
+  if (typeof raw === 'string') {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim())
+    if (match) {
+      return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0)
+    }
+  }
+  const parsed = new Date(raw)
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
 
 function reminderPayload(body) {
   const payload = {}
@@ -1129,8 +1237,20 @@ function reminderPayload(body) {
     const d = Number(body.recur_day)
     payload.recur_day = Number.isInteger(d) && d >= 1 && d <= 31 ? d : null
   }
-  if (body.start_date !== undefined) payload.start_date = body.start_date ? new Date(body.start_date) : null
-  if (body.due_date !== undefined) payload.due_date = body.due_date ? new Date(body.due_date) : null
+  if (body.start_date !== undefined) {
+    if (!body.start_date) payload.start_date = null
+    else {
+      const parsedDate = parseApiDate(body.start_date)
+      if (parsedDate) payload.start_date = parsedDate
+    }
+  }
+  if (body.due_date !== undefined) {
+    if (!body.due_date) payload.due_date = null
+    else {
+      const parsedDate = parseApiDate(body.due_date)
+      if (parsedDate) payload.due_date = parsedDate
+    }
+  }
   if (body.remind_days_before !== undefined) {
     const days = Number(body.remind_days_before)
     if (Number.isInteger(days) && days >= 0 && days <= 365) payload.remind_days_before = days
@@ -1140,7 +1260,11 @@ function reminderPayload(body) {
     payload.last_completed_cycle = typeof body.last_completed_cycle === 'string' ? body.last_completed_cycle.trim().slice(0, 20) || null : null
   }
   if (body.last_completed_at !== undefined) {
-    payload.last_completed_at = body.last_completed_at ? new Date(body.last_completed_at) : null
+    if (!body.last_completed_at) payload.last_completed_at = null
+    else {
+      const parsedDate = new Date(body.last_completed_at)
+      if (!Number.isNaN(parsedDate.getTime())) payload.last_completed_at = parsedDate
+    }
   }
   if (body.action_url !== undefined) payload.action_url = typeof body.action_url === 'string' ? body.action_url.trim().slice(0, 500) || null : null
   if (body.action_label !== undefined) payload.action_label = typeof body.action_label === 'string' ? body.action_label.trim().slice(0, 100) || null : null

@@ -7,6 +7,7 @@ import { isIP } from 'node:net'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import 'dotenv/config'
+import { checkDockerImageVersion, inspectContainer } from './dockerClient.js'
 
 const execFileAsync = promisify(execFile)
 const githubApiBase = (process.env.GITHUB_API_BASE || 'https://api.github.com').replace(/\/$/, '')
@@ -147,17 +148,32 @@ export async function checkVersion(service) {
   }
 
   if (service.version_type === 4) {
-    if (!service.docker_name) throw new Error('Docker 检测需要填写容器名称')
-    const { stdout } = await execFileAsync('docker', ['inspect', service.docker_name, '--format', '{{json .State}}'], { timeout: 10000 })
-    const state = JSON.parse(stdout)
-    update.docker_status = state.Running ? 1 : state.Status === 'exited' ? 3 : state.Status === 'created' ? 2 : 4
-    update.docker_health = state.Health?.Status || null
-    update.docker_restart_count = Number(state.RestartCount || 0)
-    update.docker_last_check_at = now
-    if (service.docker_image) {
-      const { stdout: image } = await execFileAsync('docker', ['image', 'inspect', service.docker_image, '--format', '{{join .RepoTags ","}}'], { timeout: 10000 })
-      update.remote_version = image.trim() || null
+    if (!service.docker_name && !service.docker_image) {
+      throw new Error('Docker 检测需要填写容器名称或镜像名称')
     }
+
+    let containerInfo = null
+    if (service.docker_name) {
+      containerInfo = await inspectContainer(service.docker_name)
+      update.docker_status = containerInfo.docker_status
+      update.docker_health = containerInfo.docker_health
+      update.docker_restart_count = containerInfo.docker_restart_count
+      update.docker_last_check_at = now
+    }
+
+    const imageRef = service.docker_image || containerInfo?.imageName
+    const imageCheck = await checkDockerImageVersion({
+      imageName: imageRef,
+      containerInfo
+    })
+
+    if (!service.docker_image && imageCheck.docker_image) {
+      update.docker_image = imageCheck.docker_image.slice(0, 255)
+    }
+    update.local_version = imageCheck.local_version
+    update.remote_version = imageCheck.remote_version
+    update.version_status = imageCheck.version_status
+    comparisonHandled = true
   }
 
   if (!comparisonHandled && (update.remote_version !== undefined || update.local_version !== undefined)) {
@@ -279,26 +295,53 @@ export async function refreshServiceStatus(service) {
   const now = new Date()
   const update = { last_check_at: now }
   const address = service.lan_url || service.wan_url
-  const hasDockerCheck = service.docker_enabled && service.docker_name
+  const hasDockerCheck = Boolean(service.docker_enabled && service.docker_name)
+  let dockerCheckSucceeded = false
+
   if (hasDockerCheck) {
     try {
-      const { stdout } = await execFileAsync('docker', ['inspect', service.docker_name, '--format', '{{json .State}}'], { timeout: statusCheckTimeoutMs })
-      const state = JSON.parse(stdout)
-      update.docker_status = state.Running ? 1 : state.Status === 'exited' ? 3 : state.Status === 'created' ? 2 : 4
-      update.docker_health = state.Health?.Status || null
-      update.docker_restart_count = Number(state.RestartCount || 0)
+      const containerInfo = await inspectContainer(service.docker_name)
+      update.docker_status = containerInfo.docker_status
+      update.docker_health = containerInfo.docker_health
+      update.docker_restart_count = containerInfo.docker_restart_count
       update.docker_last_check_at = now
-      update.status = state.Running && (!state.Health || state.Health.Status !== 'unhealthy') ? 1 : state.Running ? 2 : 0
-    } catch {
-      update.docker_status = 3
+      if (!service.docker_image && containerInfo.imageName) {
+        update.docker_image = containerInfo.imageName.slice(0, 255)
+      }
+
+      if (containerInfo.docker_status === 1) {
+        update.status = 1
+      } else if (containerInfo.running && containerInfo.docker_status === 4) {
+        update.status = 2
+      } else if (containerInfo.docker_status === 4 || (containerInfo.docker_status === 3 && containerInfo.exitCode !== 0)) {
+        update.status = 3
+      } else {
+        update.status = 0
+      }
+      dockerCheckSucceeded = true
+    } catch (error) {
       update.docker_last_check_at = now
-      update.status = 3
+      if (error.code === 'DOCKER_UNAVAILABLE' || error.code === 'DOCKER_PERMISSION_DENIED') {
+        update.docker_status = 0
+        update.docker_health = error.code === 'DOCKER_PERMISSION_DENIED' ? 'permission_denied' : 'docker_unavailable'
+      } else if (error.code === 'CONTAINER_NOT_FOUND') {
+        update.docker_status = 3
+        update.docker_health = 'not_found'
+        update.status = 3
+        dockerCheckSucceeded = true
+      } else {
+        update.docker_status = 3
+        update.docker_health = String(error.code || 'check_failed').toLowerCase().slice(0, 30)
+        update.status = 3
+        dockerCheckSucceeded = true
+      }
     }
   }
+
   if (address && /^udp:\/\//i.test(address)) {
     const reachable = await probeRakNetUdp(address)
     update.status = reachable ? 1 : 0
-  } else if (address && !hasDockerCheck) {
+  } else if (address && !dockerCheckSucceeded) {
     const reachable = await probeUrl(address, service.lan_url ? 'http' : 'https', {
       allowSelfSigned: Boolean(service.lan_url)
     })

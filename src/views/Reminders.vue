@@ -21,13 +21,48 @@ import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 import { marked } from 'marked'
 import { useRemindersStore } from '../stores/reminders'
+import {
+  formatLocalDateInput,
+  formatPeriodText,
+  getCycleInfo,
+  getReminderState,
+  hasReminderPeriod,
+  parseLocalDate
+} from '../../shared/reminderCycle'
 
-// Configure marked: open links in new tab
-const renderer = new marked.Renderer()
-renderer.link = ({ href, title, text }) => {
-  const titleAttr = title ? ` title="${title}"` : ''
-  return `<a href="${href}" target="_blank" rel="noopener noreferrer" class="desc-link"${titleAttr}>${text}</a>`
+function escapeAttr(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
 }
+
+function safeMarkdownHref(rawHref) {
+  const value = String(rawHref || '').trim()
+  if (!value) return ''
+  if (value.startsWith('/')) return value
+  try {
+    const parsed = new URL(value)
+    if (['http:', 'https:', 'mailto:'].includes(parsed.protocol)) {
+      return parsed.href
+    }
+  } catch {
+    return ''
+  }
+  return ''
+}
+
+// Configure marked: open links in new tab & sanitize raw HTML
+const renderer = new marked.Renderer()
+renderer.link = function ({ href, title, text, tokens, autolink }) {
+  const renderedLabel = autolink || !tokens ? escapeAttr(text) : this.parser.parseInline(tokens)
+  const safeUrl = safeMarkdownHref(href)
+  if (!safeUrl) return renderedLabel
+  const titleAttr = title ? ` title="${escapeAttr(title)}"` : ''
+  return `<a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="desc-link"${titleAttr}>${renderedLabel}</a>`
+}
+renderer.html = ({ text }) => escapeAttr(text)
 marked.setOptions({ renderer, breaks: true })
 
 const store = useRemindersStore()
@@ -95,14 +130,14 @@ const visibleReminders = computed(() => {
   })
 
   // Sort:
-  // 1. Incomplete first, completed (done) at the back
+  // 1. Active/pending/overdue (0) -> Snoozed (1) -> Completed/done (2)
   // 2. Earliest deadline / due date first
   return [...filtered].sort((a, b) => {
     const stateA = getReminderState(a)
     const stateB = getReminderState(b)
-    const aDone = stateA.isDone ? 1 : 0
-    const bDone = stateB.isDone ? 1 : 0
-    if (aDone !== bDone) return aDone - bDone
+    const tierA = stateA.isDone ? 2 : (stateA.isSnoozed ? 1 : 0)
+    const tierB = stateB.isDone ? 2 : (stateB.isSnoozed ? 1 : 0)
+    if (tierA !== tierB) return tierA - tierB
 
     const winA = getCycleInfo(a)
     const winB = getCycleInfo(b)
@@ -114,354 +149,6 @@ const visibleReminders = computed(() => {
     return (b.id || 0) - (a.id || 0)
   })
 })
-
-// ── Window & Cycle calculation ───────────────────────────
-function getCycleInfo(r) {
-  const now = new Date()
-  const currentYear = now.getFullYear()
-  const currentMonth = now.getMonth() // 0-based
-  const msPerDay = 86400000
-
-  // 1. One-off ('once')
-  if (r.recur_type === 'once') {
-    const start = r.start_date ? new Date(r.start_date) : null
-    let end = r.due_date ? new Date(r.due_date) : null
-    if (end) end.setHours(23, 59, 59, 999)
-    const isDone = r.status === 'done' || r.last_completed_cycle === 'once'
-    const isOverdue = !isDone && end && (now.getTime() > end.getTime())
-    const overdueDays = isOverdue ? Math.ceil((now.getTime() - end.getTime()) / msPerDay) : 0
-    return {
-      cycleKey: 'once',
-      cycleLabel: '',
-      start,
-      end,
-      isPeriod: Boolean(start),
-      isDone,
-      isOverdue,
-      overdueDays,
-      lastDoneCycle: isDone ? 'once' : null
-    }
-  }
-
-  // 2. Yearly ('yearly')
-  if (r.recur_type === 'yearly' && r.recur_month && r.recur_day) {
-    const hasStart = Boolean(r.start_month && r.start_day)
-    const isCrossYear = hasStart && (r.start_month > r.recur_month || (r.start_month === r.recur_month && r.start_day > r.recur_day))
-
-    let lastCompletedYear = null
-    if (r.last_completed_cycle) {
-      const parsed = parseInt(r.last_completed_cycle, 10)
-      if (!isNaN(parsed)) lastCompletedYear = parsed
-    } else if (r.status === 'done') {
-      lastCompletedYear = currentYear
-    }
-
-    // Determine target year
-    let targetYear = currentYear
-    if (lastCompletedYear !== null && lastCompletedYear >= currentYear) {
-      targetYear = lastCompletedYear + 1
-    }
-
-    // Compute deadline for targetYear
-    const end = new Date(targetYear, r.recur_month - 1, r.recur_day, 23, 59, 59)
-
-    // Compute window open for targetYear
-    let windowOpen
-    let start = null
-    if (hasStart) {
-      const startYear = isCrossYear ? targetYear - 1 : targetYear
-      start = new Date(startYear, r.start_month - 1, r.start_day, 0, 0, 0)
-      const remindDays = r.remind_days_before ?? 30
-      windowOpen = new Date(start.getTime() - remindDays * msPerDay)
-    } else {
-      const remindDays = r.remind_days_before ?? 30
-      windowOpen = new Date(end.getTime() - remindDays * msPerDay)
-    }
-
-    let isDone = false
-    let isOverdue = false
-    let isActive = false
-    const daysToWindowOpen = Math.ceil((windowOpen.getTime() - now.getTime()) / msPerDay)
-    const daysToEnd = Math.ceil((end.getTime() - now.getTime()) / msPerDay)
-
-    if (lastCompletedYear !== null && lastCompletedYear >= currentYear) {
-      // Completed current cycle or ahead:
-      // If the window for targetYear has NOT opened yet, stay in COMPLETED state!
-      if (now.getTime() < windowOpen.getTime()) {
-        isDone = true
-      } else {
-        // Window has opened -> automatically wakes up!
-        isDone = false
-        if (now.getTime() > end.getTime()) {
-          isOverdue = true
-        } else {
-          isActive = true
-        }
-      }
-    } else {
-      // Current cycle not completed
-      if (now.getTime() > end.getTime()) {
-        isOverdue = true
-        isActive = true
-      } else if (now.getTime() >= windowOpen.getTime()) {
-        isActive = true
-      }
-    }
-
-    const overdueDays = isOverdue ? Math.max(1, Math.ceil((now.getTime() - end.getTime()) / msPerDay)) : 0
-
-    return {
-      cycleKey: String(targetYear),
-      cycleLabel: `${targetYear}年`,
-      targetYear,
-      lastCompletedYear,
-      start,
-      end,
-      windowOpen,
-      daysToWindowOpen,
-      daysToEnd,
-      isPeriod: hasStart,
-      isDone,
-      isOverdue,
-      isActive,
-      overdueDays,
-      lastDoneCycle: lastCompletedYear ? `${lastCompletedYear}年` : null
-    }
-  }
-
-  // 3. Monthly ('monthly')
-  if (r.recur_type === 'monthly' && r.recur_day) {
-    const hasStart = Boolean(r.start_day)
-    const fmtMonthCycle = (y, m) => `${y}-${String(m + 1).padStart(2, '0')}`
-
-    let lastCompletedIndex = null
-    let lastCompletedLabel = null
-    if (r.last_completed_cycle && r.last_completed_cycle.includes('-')) {
-      const [yStr, mStr] = r.last_completed_cycle.split('-')
-      const py = parseInt(yStr, 10)
-      const pm = parseInt(mStr, 10) - 1
-      if (!isNaN(py) && !isNaN(pm)) {
-        lastCompletedIndex = py * 12 + pm
-        lastCompletedLabel = `${pm + 1}月`
-      }
-    } else if (r.status === 'done') {
-      lastCompletedIndex = currentYear * 12 + currentMonth
-      lastCompletedLabel = `${currentMonth + 1}月`
-    }
-
-    const currentIndex = currentYear * 12 + currentMonth
-
-    let targetIndex = currentIndex
-    if (lastCompletedIndex !== null && lastCompletedIndex >= currentIndex) {
-      targetIndex = lastCompletedIndex + 1
-    }
-
-    const targetY = Math.floor(targetIndex / 12)
-    const targetM = targetIndex % 12
-
-    const end = new Date(targetY, targetM, r.recur_day, 23, 59, 59)
-
-    let windowOpen
-    let start = null
-    if (hasStart) {
-      start = new Date(targetY, targetM, r.start_day, 0, 0, 0)
-      const remindDays = r.remind_days_before ?? 5
-      windowOpen = new Date(start.getTime() - remindDays * msPerDay)
-    } else {
-      const remindDays = r.remind_days_before ?? 5
-      windowOpen = new Date(end.getTime() - remindDays * msPerDay)
-    }
-
-    let isDone = false
-    let isOverdue = false
-    let isActive = false
-    const daysToEnd = Math.ceil((end.getTime() - now.getTime()) / msPerDay)
-    const daysToWindowOpen = Math.ceil((windowOpen.getTime() - now.getTime()) / msPerDay)
-
-    if (lastCompletedIndex !== null && lastCompletedIndex >= currentIndex) {
-      if (now.getTime() < windowOpen.getTime()) {
-        isDone = true
-      } else {
-        isDone = false
-        if (now.getTime() > end.getTime()) {
-          isOverdue = true
-        } else {
-          isActive = true
-        }
-      }
-    } else {
-      if (now.getTime() > end.getTime()) {
-        isOverdue = true
-        isActive = true
-      } else if (now.getTime() >= windowOpen.getTime()) {
-        isActive = true
-      }
-    }
-
-    const overdueDays = isOverdue ? Math.max(1, Math.ceil((now.getTime() - end.getTime()) / msPerDay)) : 0
-
-    return {
-      cycleKey: fmtMonthCycle(targetY, targetM),
-      cycleLabel: `${targetM + 1}月`,
-      start,
-      end,
-      windowOpen,
-      daysToWindowOpen,
-      daysToEnd,
-      isPeriod: hasStart,
-      isDone,
-      isOverdue,
-      isActive,
-      overdueDays,
-      lastDoneCycle: lastCompletedLabel
-    }
-  }
-
-  return null
-}
-
-function getPeriodInfo(r) {
-  return getCycleInfo(r)
-}
-
-function getReminderState(r) {
-  const win = getCycleInfo(r)
-  if (!win || !win.end) {
-    if (r.status === 'done') {
-      return { level: 'done', label: '已完成', badgeClass: 'level-done', progress: 100, isActive: false, isDone: true, isPeriodProgress: false, isPeriod: false }
-    }
-    return { level: 'ok', label: '—', badgeClass: 'level-ok', progress: 0, isActive: false, isDone: false, isPeriodProgress: false, isPeriod: false }
-  }
-
-  const now = Date.now()
-  const msPerDay = 86400000
-  const isPeriod = Boolean(win.isPeriod)
-
-  // 1. If currently in COMPLETED / RESTING state
-  if (win.isDone) {
-    const daysWait = win.daysToWindowOpen ?? win.daysToEnd
-    const prevPrefix = win.lastDoneCycle ? `${win.lastDoneCycle}已办结 · ` : '已完成 · '
-    const label = daysWait > 0 ? `${prevPrefix}距下期 ${daysWait} 天` : (win.lastDoneCycle ? `${win.lastDoneCycle}已办结` : '已完成')
-    return {
-      level: 'done',
-      label,
-      badgeClass: 'level-done',
-      progress: 100,
-      isActive: false,
-      isDone: true,
-      isPeriodProgress: false,
-      isPeriod,
-      daysWait
-    }
-  }
-
-  // 2. Overdue from previous or current cycle
-  if (win.isOverdue) {
-    const cyclePrefix = win.cycleLabel ? `${win.cycleLabel} ` : ''
-    return {
-      level: 'critical',
-      label: `${cyclePrefix}已逾期！请尽快办理`,
-      badgeClass: 'level-critical',
-      progress: 100,
-      isExpired: true,
-      isActive: true,
-      isDone: false,
-      isOverdue: true,
-      isPeriodProgress: false,
-      isPeriod,
-      overdueDays: win.overdueDays
-    }
-  }
-
-  // 3. Period with start & end
-  if (win.start) {
-    const daysToStart = Math.ceil((win.start.getTime() - now) / msPerDay)
-    const daysToEnd = Math.ceil((win.end.getTime() - now) / msPerDay)
-
-    if (now < win.start.getTime()) {
-      const cyclePrefix = win.cycleLabel ? `${win.cycleLabel} ` : ''
-      return {
-        level: daysToStart <= 7 ? 'warning' : 'ok',
-        label: daysToStart <= 1 ? `${cyclePrefix}明天开始办理` : `${cyclePrefix}还有 ${daysToStart} 天开始`,
-        badgeClass: daysToStart <= 7 ? 'level-warning' : 'level-upcoming',
-        daysToStart,
-        daysToEnd,
-        progress: 0,
-        isUpcoming: true,
-        isActive: false,
-        isDone: false,
-        isPeriodProgress: false,
-        isPeriod
-      }
-    }
-
-    if (now >= win.start.getTime() && now <= win.end.getTime()) {
-      const totalDays = Math.max(1, Math.ceil((win.end.getTime() - win.start.getTime()) / msPerDay))
-      const elapsedDays = Math.max(0, Math.ceil((now - win.start.getTime()) / msPerDay))
-      const progress = Math.min(100, Math.max(5, Math.round((elapsedDays / totalDays) * 100)))
-
-      if (daysToEnd <= 3) {
-        return {
-          level: 'critical',
-          label: daysToEnd <= 0 ? '今日截止！' : `最后 ${daysToEnd} 天截止！`,
-          badgeClass: 'level-critical',
-          daysToEnd,
-          totalDays,
-          elapsedDays,
-          progress,
-          isActive: true,
-          isDone: false,
-          isPeriodProgress: true,
-          isPeriod
-        }
-      }
-      return {
-        level: daysToEnd <= 7 ? 'warning' : 'active',
-        label: `办理期中 · 还剩 ${daysToEnd} 天`,
-        badgeClass: daysToEnd <= 7 ? 'level-warning' : 'level-active',
-        daysToEnd,
-        totalDays,
-        elapsedDays,
-        progress,
-        isActive: true,
-        isDone: false,
-        isPeriodProgress: true,
-        isPeriod
-      }
-    }
-  }
-
-  // 4. Single point in time deadline (NO start date)
-  const days = Math.ceil((win.end.getTime() - now) / msPerDay)
-  const remindBefore = r.remind_days_before ?? 30
-  if (days <= 0) return { level: 'critical', label: '今天截止！', badgeClass: 'level-critical', days, isActive: true, isDone: false, isPeriodProgress: false, isPeriod }
-  if (days <= 3) return { level: 'critical', label: `仅剩 ${days} 天`, badgeClass: 'level-critical', days, isActive: true, isDone: false, isPeriodProgress: false, isPeriod }
-  if (days <= remindBefore) return { level: 'warning', label: `还有 ${days} 天`, badgeClass: 'level-warning', days, isActive: true, isDone: false, isPeriodProgress: false, isPeriod }
-  return { level: 'ok', label: `还有 ${days} 天`, badgeClass: 'level-ok', days, isActive: false, isDone: false, isPeriodProgress: false, isPeriod }
-}
-
-function formatPeriodText(r) {
-  if (r.recur_type === 'yearly') {
-    if (r.start_month && r.start_day) {
-      return `每年 ${r.start_month} 月 ${r.start_day} 日 ～ ${r.recur_month} 月 ${r.recur_day} 日`
-    }
-    return `每年 ${r.recur_month} 月 ${r.recur_day} 日 截止`
-  }
-  if (r.recur_type === 'monthly') {
-    if (r.start_day) {
-      return `每月 ${r.start_day} 日 ～ ${r.recur_day} 日`
-    }
-    return `每月 ${r.recur_day} 日 截止`
-  }
-  if (r.recur_type === 'once') {
-    const fmt = (d) => d ? new Date(d).toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' }) : ''
-    if (r.start_date && r.due_date) {
-      return `${fmt(r.start_date)} ～ ${fmt(r.due_date)}`
-    }
-    if (r.due_date) return `${fmt(r.due_date)} 截止`
-  }
-  return '—'
-}
 
 function recurLabel(r) {
   if (r.recur_type === 'yearly') {
@@ -501,6 +188,9 @@ function isLongDesc(text) {
 
 function statusTagInfo(r) {
   const state = getReminderState(r)
+  if (state.isSnoozed) {
+    return { label: '已暂缓', className: 'status-pending' }
+  }
   if (state.isDone) {
     return { label: '已完成', className: 'status-done' }
   }
@@ -549,34 +239,42 @@ const EMPTY_FORM = () => ({
 })
 const form = ref(EMPTY_FORM())
 
+const editingOrig = ref({ status: 'pending', recur_type: 'yearly', last_completed_cycle: null, last_completed_at: null })
+
 function openAdd() {
   form.value = EMPTY_FORM()
   isEditing.value = false
   editingId.value = null
+  editingOrig.value = { status: 'pending', recur_type: 'yearly', last_completed_cycle: null, last_completed_at: null }
   dialogVisible.value = true
 }
 
 function openEdit(r) {
-  const hasPeriod = Boolean(
-    (r.recur_type === 'yearly' && r.start_month && r.start_day) ||
-    (r.recur_type === 'monthly' && r.start_day) ||
-    (r.recur_type === 'once' && r.start_date)
-  )
+  const effectiveStatus = r.status === 'snoozed'
+    ? 'snoozed'
+    : (getReminderState(r).isDone ? 'done' : 'pending')
+
+  editingOrig.value = {
+    status: effectiveStatus,
+    recur_type: r.recur_type || 'yearly',
+    last_completed_cycle: r.last_completed_cycle || null,
+    last_completed_at: r.last_completed_at || null
+  }
 
   form.value = {
     title: r.title || '',
     description: r.description || '',
     category: r.category || '',
-    date_mode: hasPeriod ? 'period' : 'single',
+    date_mode: hasReminderPeriod(r) ? 'period' : 'single',
     recur_type: r.recur_type || 'yearly',
     start_month: r.start_month ?? null,
     start_day: r.start_day ?? null,
     recur_month: r.recur_month ?? null,
     recur_day: r.recur_day ?? null,
-    start_date: r.start_date ? new Date(r.start_date).toISOString().slice(0, 10) : null,
-    due_date: r.due_date ? new Date(r.due_date).toISOString().slice(0, 10) : null,
+    start_date: formatLocalDateInput(r.start_date),
+    due_date: formatLocalDateInput(r.due_date),
     remind_days_before: r.remind_days_before ?? 30,
-    status: r.status || 'pending',
+    status: effectiveStatus,
     action_url: r.action_url || '',
     action_label: r.action_label || ''
   }
@@ -585,11 +283,35 @@ function openEdit(r) {
   dialogVisible.value = true
 }
 
+function validateForm() {
+  const f = form.value
+  if (!f.title.trim()) return '请填写标题'
+  const isPeriodMode = f.date_mode === 'period'
+
+  if (f.recur_type === 'yearly') {
+    if (isPeriodMode && (!f.start_month || !f.start_day)) return '请填写每年开始办理月日'
+    if (!f.recur_month || !f.recur_day) return '请填写每年截止月日'
+  } else if (f.recur_type === 'monthly') {
+    if (isPeriodMode && !f.start_day) return '请填写每月开始日'
+    if (!f.recur_day) return '请填写每月截止日'
+  } else if (f.recur_type === 'once') {
+    if (isPeriodMode) {
+      if (!f.start_date || !f.due_date) return '请填写开始日期和截止日期'
+      const start = parseLocalDate(f.start_date, false)
+      const end = parseLocalDate(f.due_date, true)
+      if (start && end && start.getTime() > end.getTime()) return '截止日期不能早于开始日期'
+    } else if (!f.due_date) {
+      return '请填写截止日期'
+    }
+  }
+  return ''
+}
+
 function buildPayload() {
   const f = form.value
   const isPeriodMode = f.date_mode === 'period'
 
-  return {
+  const base = {
     title: f.title.trim(),
     description: f.description?.trim() || null,
     category: f.category?.trim() || null,
@@ -605,10 +327,33 @@ function buildPayload() {
     action_url: f.action_url?.trim() || null,
     action_label: f.action_label?.trim() || null
   }
+
+  if (f.status === 'done') {
+    const canKeepExisting =
+      isEditing.value &&
+      editingOrig.value.status === 'done' &&
+      editingOrig.value.recur_type === f.recur_type &&
+      Boolean(editingOrig.value.last_completed_cycle)
+
+    if (canKeepExisting) {
+      base.last_completed_cycle = editingOrig.value.last_completed_cycle
+      base.last_completed_at = editingOrig.value.last_completed_at || new Date()
+    } else {
+      const win = getCycleInfo({ ...base, status: 'pending', last_completed_cycle: null })
+      base.last_completed_cycle = win?.cycleKey || 'done'
+      base.last_completed_at = new Date()
+    }
+  } else {
+    base.last_completed_cycle = null
+    base.last_completed_at = null
+  }
+
+  return base
 }
 
 async function save() {
-  if (!form.value.title.trim()) return ElMessage.warning('请填写标题')
+  const errMsg = validateForm()
+  if (errMsg) return ElMessage.warning(errMsg)
   saving.value = true
   try {
     if (isEditing.value) {
@@ -672,7 +417,16 @@ function handleMenu(cmd, r) {
 }
 
 function openUrl(url) {
-  if (url) window.open(url.startsWith('http') ? url : `https://${url}`, '_blank', 'noopener')
+  if (!url) return
+  const candidate = /^https?:\/\//i.test(url) ? url : `https://${url}`
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      window.open(parsed.href, '_blank', 'noopener,noreferrer')
+    }
+  } catch {
+    // Ignore invalid URL
+  }
 }
 
 onMounted(() => store.fetchReminders())

@@ -90,7 +90,7 @@ Each service has a **检测版本** action. It runs on the deployment server and
 | Git 标签 | Reads the latest GitHub tag and optionally the local Git tag | GitHub URL; local path is optional |
 | GitHub Release | Reads the latest GitHub Release | GitHub URL |
 | package.json | Reads `version` from the local `package.json` | Local path |
-| Docker 镜像 | Reads container state and locally available image tags | Docker container name; Docker CLI access |
+| Docker 镜像 | Reads container state, local OCI version/digest, and checks remote registry manifest digests for updates | Docker container name or image; Docker Socket (`/var/run/docker.sock`) or CLI access |
 | 手动维护 | Does not run automated detection | Enter versions manually |
 
 The deployment process must have outbound access to `api.github.com` for GitHub checks. For local Git, package.json, and Docker checks, the configured `local_path` and Docker socket must be accessible to the user running the Node service.

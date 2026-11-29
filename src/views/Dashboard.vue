@@ -13,6 +13,7 @@ const router = useRouter()
 const services = computed(() => servicesStore.services)
 const loading = computed(() => servicesStore.loading)
 const checkingId = computed(() => servicesStore.checkingId)
+const refreshingId = computed(() => servicesStore.refreshingId)
 const checkingAll = computed(() => servicesStore.checkingAll)
 const checkingProgress = computed(() => servicesStore.checkingProgress)
 
@@ -20,6 +21,7 @@ const openFrpId = ref(null)
 const filter = ref('全部')
 const filters = ['全部', '运行中', '有更新', '维护中']
 const statusMeta = { 0: ['离线', 'info'], 1: ['运行中', 'success'], 2: ['告警', 'warning'], 3: ['异常', 'danger'], 4: ['维护中', 'info'] }
+const dockerStatusMetaMap = { 0: ['未知', 'info'], 1: ['运行中', 'success'], 2: ['已停止', 'warning'], 3: ['已退出', 'danger'], 4: ['不健康', 'danger'] }
 const serviceIconMap = { Monitor, Platform, Avatar, UserFilled, DataAnalysis, DataBoard, PieChart, Odometer, Cpu, Connection, House, Grid, Folder, FolderOpened, Picture, Camera, Calendar, Lock, Key, User, Message, Bell, Headset, Link, Share, Collection, Document, CopyDocument, Files, Download, Upload, AlarmClock, Film, VideoCamera, VideoCameraFilled, ShoppingCart, Coin, Tools, Setting, Management, Tickets, Box, Wallet, CircleCheck, Warning, InfoFilled }
 
 const visibleServices = computed(() => services.value.filter((service) => {
@@ -30,6 +32,7 @@ const visibleServices = computed(() => services.value.filter((service) => {
 }))
 
 function statusFor(value) { return statusMeta[value] || statusMeta[0] }
+function dockerStatusFor(value) { return dockerStatusMetaMap[value] || dockerStatusMetaMap[0] }
 function serviceIcon(icon) { return serviceIconMap[icon] || Monitor }
 function hasServiceValue(value) {
   const normalized = String(value ?? '').trim().toLowerCase()
@@ -138,7 +141,18 @@ async function copyNote() {
   }
 }
 
+async function refreshOneService(service) {
+  if (checkingAll.value) return
+  try {
+    await servicesStore.refreshService(service.id)
+    ElMessage.success('状态已刷新')
+  } catch (error) {
+    ElMessage.error(error.message || '状态刷新失败')
+  }
+}
+
 function handleServiceMenu(command, service) {
+  if (command === 'refresh') return refreshOneService(service)
   if (command === 'check') return checkVersion(service)
   if (command === 'edit') return router.push({ path: '/services', query: { edit: service.id } })
   if (command === 'delete') return removeService(service)
@@ -157,7 +171,7 @@ onBeforeUnmount(() => document.removeEventListener('click', closeFrpOutside))
 <template>
   <div class="page-head"><div><h1>系统总览</h1></div><div class="heading-actions"><el-button class="version-check-btn" type="primary" :loading="checkingAll" :disabled="loading" @click="checkAllVersions"><el-icon><CircleCheck /></el-icon>{{ checkingAll ? `检测中 ${checkingProgress}/${services.length}` : '检测版本' }}</el-button><el-button class="refresh-btn" plain :loading="loading" :disabled="checkingAll" @click="loadDashboard({ notify: true })"><el-icon><Refresh /></el-icon>刷新状态</el-button><div class="filter-tabs"><button v-for="item in filters" :key="item" :class="{ selected: filter === item }" @click="filter = item">{{ item }}</button></div><router-link class="overview-link" to="/services">管理服务 <el-icon><TopRight /></el-icon></router-link></div></div>
   <section class="section overview-services-section">
-    <div v-loading="loading" class="services-grid"><div v-if="!loading && !visibleServices.length" class="empty-state">暂无符合条件的服务，请前往“我的服务”添加或调整服务信息。</div><article v-for="service in visibleServices" :key="service.id" class="service-card"><div class="service-card-head"><div class="service-logo"><el-icon><component :is="serviceIcon(service.icon)" /></el-icon></div><div class="service-title"><h3>{{ service.name }}</h3><span>{{ service.description || '未填写描述' }}</span></div><el-dropdown trigger="click" :disabled="checkingAll" @command="(command) => handleServiceMenu(command, service)"><button class="card-menu" title="更多操作"><el-icon class="more"><MoreFilled /></el-icon></button><template #dropdown><el-dropdown-menu class="service-action-menu"><el-dropdown-item command="check" :disabled="checkingAll || checkingId === service.id">{{ checkingId === service.id ? '检测中...' : '检测版本' }}</el-dropdown-item><el-dropdown-item command="edit">编辑服务</el-dropdown-item><el-dropdown-item command="delete" divided>删除服务</el-dropdown-item></el-dropdown-menu></template></el-dropdown></div><div class="service-meta"><el-tag :type="statusFor(service.status)[1]" effect="dark" size="small"><i class="status-dot"></i>{{ statusFor(service.status)[0] }}</el-tag><span class="category">{{ service.category || '未分类' }}</span><span class="updated"><Clock /> {{ formatTime(service.updated_at) }}</span></div><div class="version-row"><div><span>当前版本</span><strong>{{ service.local_version || '-' }}</strong></div><div v-if="service.remote_version" class="version-latest"><span>远程版本</span><strong>{{ service.remote_version }}</strong></div><div v-if="service.version_status === 2" class="update-pill">有新版本</div></div><div class="service-links"><button v-if="hasServiceValue(service.lan_url)" @click="openUrl(service.lan_url, 'http')"><el-icon><Connection /></el-icon>内网访问</button><button v-if="hasServiceValue(service.wan_url)" @click="openUrl(service.wan_url)"><el-icon><TopRight /></el-icon>公网访问</button><button v-if="hasServiceValue(service.github_url)" @click="openUrl(service.github_url)"><el-icon><Box /></el-icon>GitHub</button><span v-if="hasServiceValue(service.frp_username) || hasServiceValue(service.frp_password)" class="frp-info-wrap"><button class="frp-info-button" type="button" title="查看 FRP 信息" @click.stop="toggleFrp(service)"><el-icon><Lock /></el-icon>FRP</button><span class="frp-info" :class="{ visible: openFrpId === service.id }"><strong>FRP 信息</strong><span>用户名：{{ hasServiceValue(service.frp_username) ? service.frp_username : '未填写' }}</span><span>密码：{{ hasServiceValue(service.frp_password) ? service.frp_password : '未填写' }}</span></span></span><el-tooltip v-if="hasServiceValue(service.notes)" :content="service.notes" placement="top" popper-class="note-tooltip" :show-after="300"><button type="button" class="note-btn has-note" title="查看/编辑备注" @click.stop="openNote(service)"><el-icon><Document /></el-icon>备注<span class="note-dot"></span></button></el-tooltip><button v-else type="button" class="note-btn" title="添加备注" @click.stop="openNote(service, true)"><el-icon><Document /></el-icon>备注</button></div></article></div>
+    <div v-loading="loading" class="services-grid"><div v-if="!loading && !visibleServices.length" class="empty-state">暂无符合条件的服务，请前往“我的服务”添加或调整服务信息。</div><article v-for="service in visibleServices" :key="service.id" class="service-card"><div class="service-card-head"><div class="service-logo"><el-icon><component :is="serviceIcon(service.icon)" /></el-icon></div><div class="service-title"><h3>{{ service.name }}</h3><span>{{ service.description || '未填写描述' }}</span></div><el-dropdown trigger="click" :disabled="checkingAll" @command="(command) => handleServiceMenu(command, service)"><button class="card-menu" title="更多操作"><el-icon class="more"><MoreFilled /></el-icon></button><template #dropdown><el-dropdown-menu class="service-action-menu"><el-dropdown-item command="refresh" :disabled="checkingAll || refreshingId === service.id">{{ refreshingId === service.id ? '刷新中...' : '刷新状态' }}</el-dropdown-item><el-dropdown-item command="check" :disabled="checkingAll || checkingId === service.id">{{ checkingId === service.id ? '检测中...' : '检测版本' }}</el-dropdown-item><el-dropdown-item command="edit">编辑服务</el-dropdown-item><el-dropdown-item command="delete" divided>删除服务</el-dropdown-item></el-dropdown-menu></template></el-dropdown></div><div class="service-meta"><el-tag :type="statusFor(service.status)[1]" effect="dark" size="small"><i class="status-dot"></i>{{ statusFor(service.status)[0] }}</el-tag><span class="category">{{ service.category || '未分类' }}</span><span class="updated"><Clock /> {{ formatTime(service.updated_at) }}</span></div><div v-if="service.docker_enabled" class="docker-status-strip"><el-icon><Box /></el-icon><span class="docker-strip-name">{{ service.docker_name || 'Docker' }}</span><el-tag :type="dockerStatusFor(service.docker_status)[1]" effect="plain" size="small">{{ dockerStatusFor(service.docker_status)[0] }}</el-tag><span v-if="service.docker_health && service.docker_health !== 'healthy'" class="docker-strip-health">{{ service.docker_health }}</span><span v-if="service.docker_restart_count > 0" class="docker-strip-restart" title="重启次数">↻{{ service.docker_restart_count }}</span></div><div class="version-row"><div><span>当前版本</span><strong>{{ service.local_version || '-' }}</strong></div><div v-if="service.remote_version" class="version-latest"><span>远程版本</span><strong>{{ service.remote_version }}</strong></div><div v-if="service.version_status === 2" class="update-pill">有新版本</div></div><div class="service-links"><button v-if="hasServiceValue(service.lan_url)" @click="openUrl(service.lan_url, 'http')"><el-icon><Connection /></el-icon>内网访问</button><button v-if="hasServiceValue(service.wan_url)" @click="openUrl(service.wan_url)"><el-icon><TopRight /></el-icon>公网访问</button><button v-if="hasServiceValue(service.github_url)" @click="openUrl(service.github_url)"><el-icon><Box /></el-icon>GitHub</button><span v-if="hasServiceValue(service.frp_username) || hasServiceValue(service.frp_password)" class="frp-info-wrap"><button class="frp-info-button" type="button" title="查看 FRP 信息" @click.stop="toggleFrp(service)"><el-icon><Lock /></el-icon>FRP</button><span class="frp-info" :class="{ visible: openFrpId === service.id }"><strong>FRP 信息</strong><span>用户名：{{ hasServiceValue(service.frp_username) ? service.frp_username : '未填写' }}</span><span>密码：{{ hasServiceValue(service.frp_password) ? service.frp_password : '未填写' }}</span></span></span><el-tooltip v-if="hasServiceValue(service.notes)" :content="service.notes" placement="top" popper-class="note-tooltip" :show-after="300"><button type="button" class="note-btn has-note" title="查看/编辑备注" @click.stop="openNote(service)"><el-icon><Document /></el-icon>备注<span class="note-dot"></span></button></el-tooltip><button v-else type="button" class="note-btn" title="添加备注" @click.stop="openNote(service, true)"><el-icon><Document /></el-icon>备注</button></div></article></div>
   </section>
 
   <el-dialog

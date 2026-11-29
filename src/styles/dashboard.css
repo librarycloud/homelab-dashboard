@@ -81,4 +81,12 @@ html.homelab-light .service-note-dialog .el-button--primary:hover,.app-shell.lig
 html.homelab-light .service-note-dialog .el-button--primary.is-plain,.app-shell.light .service-note-dialog .el-button--primary.is-plain{background:var(--homelab-primary-soft)!important;border-color:rgba(var(--homelab-primary-rgb),.35)!important;color:var(--homelab-primary)!important}
 html.homelab-light .service-note-dialog .el-button--primary.is-plain:hover,.app-shell.light .service-note-dialog .el-button--primary.is-plain:hover{background:rgba(var(--homelab-primary-rgb),.18)!important;border-color:var(--homelab-primary)!important;color:var(--homelab-primary)!important}
 .note-tooltip{max-width:300px;white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.4}
+.docker-status-strip{display:flex;align-items:center;gap:6px;margin:-4px 0 10px;padding:5px 8px;border-radius:5px;background:#0d151d;border:1px solid #1d2a36;font-size:11px;color:#8fa0b2;min-width:0}
+.docker-status-strip .el-icon{font-size:13px;color:var(--homelab-primary);flex-shrink:0}
+.docker-strip-name{font-family:'DM Mono',monospace;color:#c9d6e2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.docker-strip-health{font-size:10px;color:#eca75f;margin-left:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.docker-strip-restart{font-size:10px;font-family:'DM Mono',monospace;color:#8e9fad;margin-left:auto}
+.docker-strip-health + .docker-strip-restart{margin-left:0}
+.app-shell.light .docker-status-strip{background:#f5f8fa;border-color:#e2eaef;color:#5b6d7c}
+.app-shell.light .docker-strip-name{color:#2c3d4a}
 @media(max-width:720px){.service-note-dialog{width:calc(100vw - 24px)!important}}

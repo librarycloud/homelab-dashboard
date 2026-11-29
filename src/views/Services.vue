@@ -60,6 +60,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import "element-plus/es/components/message/style/css";
 import "element-plus/es/components/message-box/style/css";
 import { useRoute, useRouter } from "vue-router";
+import { dockerApi } from "../api";
 import { useServicesStore } from "../stores/services";
 import { useSettingsStore } from "../stores/settings";
 
@@ -69,12 +70,17 @@ const settingsStore = useSettingsStore();
 const services = computed(() => servicesStore.services);
 const loading = computed(() => servicesStore.loading);
 const checkingId = computed(() => servicesStore.checkingId);
+const refreshingId = computed(() => servicesStore.refreshingId);
 const saving = ref(false);
 const dialogOpen = ref(false);
 const editingId = ref(null);
 const sortOrderChanged = ref(false);
 const search = ref("");
 const statusFilter = ref("all");
+const dockerContainers = ref([]);
+const dockerAvailable = ref(true);
+const dockerUnavailableReason = ref("");
+const loadingDockerContainers = ref(false);
 const categoryOptions = computed(() => settingsStore.categories);
 const route = useRoute();
 const router = useRouter();
@@ -100,11 +106,11 @@ const versionStatuses = [
   { value: 3, label: "检查失败" },
 ];
 const dockerStatuses = [
-  { value: 0, label: "未知" },
-  { value: 1, label: "运行中" },
-  { value: 2, label: "已停止" },
-  { value: 3, label: "已退出" },
-  { value: 4, label: "不健康" },
+  { value: 0, label: "未知", type: "info" },
+  { value: 1, label: "运行中", type: "success" },
+  { value: 2, label: "已停止", type: "warning" },
+  { value: 3, label: "已退出", type: "danger" },
+  { value: 4, label: "不健康", type: "danger" },
 ];
 const serviceIcons = [
   { value: "Monitor", label: "服务", component: Monitor },
@@ -177,7 +183,7 @@ const emptyForm = () => ({
   local_version: "",
   remote_version: "",
   version_status: 0,
-  docker_enabled: false,
+  docker_enabled: 0,
   docker_name: "",
   docker_image: "",
   docker_status: 0,
@@ -185,7 +191,7 @@ const emptyForm = () => ({
   docker_restart_count: 0,
   frp_username: "",
   frp_password: "",
-  favorite: false,
+  favorite: 0,
   notes: "",
 });
 const form = reactive(emptyForm());
@@ -217,11 +223,48 @@ function statusMeta(value) {
     statusOptions.find((option) => option.value === value) || statusOptions[0]
   );
 }
+function dockerStatusMeta(value) {
+  return (
+    dockerStatuses.find((option) => option.value === value) || dockerStatuses[0]
+  );
+}
 function serviceIcon(icon) {
   return serviceIconMap[icon] || Monitor;
 }
 function resetForm(service = null) {
-  Object.assign(form, emptyForm(), service || {});
+  Object.assign(
+    form,
+    emptyForm(),
+    service
+      ? {
+          ...service,
+          docker_enabled: service.docker_enabled ? 1 : 0,
+          favorite: service.favorite ? 1 : 0,
+        }
+      : {},
+  );
+}
+async function loadDockerContainers() {
+  loadingDockerContainers.value = true;
+  try {
+    const res = await dockerApi.containers();
+    dockerContainers.value = Array.isArray(res.containers) ? res.containers : [];
+    dockerAvailable.value = Boolean(res.available);
+    dockerUnavailableReason.value = res.available ? "" : (res.message || "");
+  } catch {
+    dockerContainers.value = [];
+    dockerAvailable.value = false;
+  } finally {
+    loadingDockerContainers.value = false;
+  }
+}
+function handleSelectDockerContainer(name) {
+  const match = dockerContainers.value.find((item) => item.name === name);
+  if (!match) return;
+  if (match.image) form.docker_image = match.image;
+  if (Number.isInteger(match.docker_status)) form.docker_status = match.docker_status;
+  form.docker_health = match.docker_health || "";
+  if (!form.name.trim()) form.name = match.name;
 }
 function openCreate() {
   editingId.value = null;
@@ -229,6 +272,7 @@ function openCreate() {
   resetForm();
   form.sort_order = services.value.length + 1;
   dialogOpen.value = true;
+  void loadDockerContainers();
 }
 function openEdit(service) {
   editingId.value = service.id;
@@ -236,6 +280,7 @@ function openEdit(service) {
   resetForm(service);
   form.sort_order = servicePosition(service) + 1;
   dialogOpen.value = true;
+  void loadDockerContainers();
 }
 function openEditFromRoute() {
   const id = Number(route.query.edit);
@@ -319,11 +364,27 @@ async function checkVersion(service) {
     ElMessage.error(error.message || "版本检测失败");
   }
 }
+async function refreshOneService(service) {
+  try {
+    await servicesStore.refreshService(service.id);
+    ElMessage.success("服务状态已刷新");
+  } catch (error) {
+    ElMessage.error(error.message || "状态刷新失败");
+  }
+}
 onMounted(() => {
   void servicesStore.fetchServices().then(() => openEditFromRoute());
   void loadCategories();
 });
 watch(() => route.query.edit, openEditFromRoute);
+watch(
+  () => form.version_type,
+  (value) => {
+    if (value === 4 && !form.docker_enabled) {
+      form.docker_enabled = 1;
+    }
+  },
+);
 </script>
 
 <template>
@@ -397,16 +458,42 @@ watch(() => route.query.edit, openEditFromRoute);
             ></span
           ></template
         ></el-table-column
-      ><el-table-column label="Docker" min-width="150"
+      ><el-table-column label="Docker" min-width="200"
         ><template #default="{ row }"
-          ><span class="docker-cell">{{
-            row.docker_enabled ? row.docker_name || "已启用" : "未配置"
-          }}</span></template
+          ><div v-if="row.docker_enabled" class="docker-cell">
+            <el-tag
+              :type="dockerStatusMeta(row.docker_status).type"
+              effect="dark"
+              size="small"
+              >{{ dockerStatusMeta(row.docker_status).label }}</el-tag
+            >
+            <span class="docker-name-text" :title="row.docker_image || row.docker_name">{{
+              row.docker_name || "已启用"
+            }}</span>
+            <span
+              v-if="row.docker_health && row.docker_health !== 'healthy'"
+              class="docker-health-badge"
+              >{{ row.docker_health }}</span
+            >
+            <span
+              v-if="row.docker_restart_count > 0"
+              class="docker-restart-badge"
+              title="容器重启次数"
+              >↻{{ row.docker_restart_count }}</span
+            >
+          </div>
+          <span v-else class="docker-cell muted">未配置</span></template
         ></el-table-column
-      ><el-table-column label="操作" width="170" fixed="right"
+      ><el-table-column label="操作" width="205" fixed="right"
         ><template #default="{ row }"
           ><div class="entry-links">
             <el-button
+              circle
+              title="刷新状态"
+              :loading="refreshingId === row.id"
+              @click="refreshOneService(row)"
+              ><el-icon><Refresh /></el-icon></el-button
+            ><el-button
               circle
               title="检测版本"
               :loading="checkingId === row.id"
@@ -521,15 +608,54 @@ watch(() => route.query.edit, openEditFromRoute);
             :inactive-value="0"
             active-text="已启用"
             inactive-text="未启用" /></el-form-item
-        ><el-form-item label="Docker 容器"
+        ><el-form-item
+          ><template #label
+            ><div class="docker-label-row">
+              <span>Docker 容器</span>
+              <button
+                v-if="form.docker_enabled"
+                type="button"
+                class="docker-scan-btn"
+                :disabled="loadingDockerContainers"
+                @click="loadDockerContainers"
+              >
+                {{ loadingDockerContainers ? "扫描中..." : "刷新容器列表" }}
+              </button>
+            </div></template
+          ><el-select
+            v-if="dockerContainers.length"
+            v-model="form.docker_name"
+            filterable
+            allow-create
+            default-first-option
+            clearable
+            popper-class="homelab-select-popper"
+            placeholder="选择或输入容器名称"
+            :disabled="!form.docker_enabled"
+            :loading="loadingDockerContainers"
+            @change="handleSelectDockerContainer"
+            ><el-option
+              v-for="container in dockerContainers"
+              :key="container.id || container.name"
+              :label="container.name"
+              :value="container.name"
+              ><div class="docker-option">
+                <span>{{ container.name }}</span>
+                <small>{{ dockerStatusMeta(container.docker_status).label }} · {{ container.image }}</small>
+              </div></el-option
+            ></el-select
           ><el-input
+            v-else
             v-model="form.docker_name"
             placeholder="uptime-kuma"
-            :disabled="!form.docker_enabled" /></el-form-item
+            :disabled="!form.docker_enabled" />
+          <div v-if="form.docker_enabled && !dockerAvailable && dockerUnavailableReason" class="docker-field-hint">
+            {{ dockerUnavailableReason }}（仍可手动填写容器名）
+          </div></el-form-item
         ><el-form-item label="Docker 镜像"
           ><el-input
             v-model="form.docker_image"
-            placeholder="louislam/uptime-kuma"
+            placeholder="louislam/uptime-kuma:latest"
             :disabled="!form.docker_enabled" /></el-form-item
         ><el-form-item label="Docker 状态"
           ><el-select
@@ -545,7 +671,10 @@ watch(() => route.query.edit, openEditFromRoute);
           ><el-input-number
             v-model="form.docker_restart_count"
             :min="0"
-            :disabled="!form.docker_enabled" /></el-form-item
+            :disabled="!form.docker_enabled" />
+          <div v-if="form.docker_enabled && form.docker_health" class="docker-field-hint">
+            健康检查状态：{{ form.docker_health }}
+          </div></el-form-item
         ><el-form-item label="收藏"
           ><el-switch
             v-model="form.favorite"

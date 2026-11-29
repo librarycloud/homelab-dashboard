@@ -110,3 +110,59 @@ html.homelab-light .el-divider__text {
   background-color: #fff;
   color: #263947;
 }
+
+/* Dark theme overrides for Element Plus DatePicker panel */
+html:not(.homelab-light) .el-picker-panel,
+html:not(.homelab-light) .el-date-picker {
+  --el-datepicker-text-color: #b9c6d3;
+  --el-datepicker-off-text-color: #526375;
+  --el-datepicker-header-text-color: #dce7ef;
+  --el-datepicker-icon-color: #8394a4;
+  --el-datepicker-border-color: #263440;
+  --el-datepicker-inner-border-color: #202d38;
+  --el-datepicker-inrange-bg-color: #183a39;
+  --el-datepicker-inrange-hover-bg-color: #1e4745;
+  --el-datepicker-active-color: var(--homelab-primary);
+  --el-datepicker-hover-text-color: var(--homelab-primary);
+  --el-datepicker-bg-color: #111a23;
+  background: #111a23 !important;
+  color: #b9c6d3 !important;
+  border-color: #2a3947 !important;
+}
+html:not(.homelab-light) .el-date-picker__header-label,
+html:not(.homelab-light) .el-picker-panel__icon-btn {
+  color: #dce7ef;
+}
+html:not(.homelab-light) .el-date-picker__header-label:hover,
+html:not(.homelab-light) .el-picker-panel__icon-btn:hover {
+  color: var(--homelab-primary);
+}
+html:not(.homelab-light) .el-date-table th {
+  color: #8392a3;
+  border-bottom-color: #202d38;
+}
+html:not(.homelab-light) .el-date-table td.today .el-date-table-cell__text {
+  color: var(--homelab-primary);
+}
+html:not(.homelab-light) .el-date-table td.current:not(.disabled) .el-date-table-cell__text {
+  background-color: var(--homelab-primary);
+  color: var(--homelab-primary-contrast);
+}
+html:not(.homelab-light) .el-month-table td .cell,
+html:not(.homelab-light) .el-year-table td .cell {
+  color: #b9c6d3;
+}
+html:not(.homelab-light) .el-month-table td.current:not(.disabled) .cell,
+html:not(.homelab-light) .el-year-table td.current:not(.disabled) .cell {
+  color: var(--homelab-primary);
+}
+
+@media (max-width: 768px) {
+  .service-dialog {
+    width: calc(100vw - 24px) !important;
+    margin: 5svh auto 0;
+  }
+  .service-dialog .el-dialog__body {
+    padding: 16px;
+  }
+}

@@ -7,6 +7,7 @@ export const useServicesStore = defineStore('services', {
     services: [],
     loading: false,
     refreshing: false,
+    refreshingId: null,
     checkingId: null,
     checkingAll: false,
     checkingProgress: 0,
@@ -39,6 +40,17 @@ export const useServicesStore = defineStore('services', {
         if (!silent) this.loading = false
       }
       return this.services
+    },
+    async refreshService(serviceId) {
+      this.refreshingId = serviceId
+      try {
+        const updated = await serviceApi.refreshOne(serviceId)
+        const index = this.services.findIndex((s) => s.id === updated.id)
+        if (index >= 0) this.services.splice(index, 1, updated)
+        return updated
+      } finally {
+        this.refreshingId = null
+      }
     },
     async checkVersion(serviceId) {
       this.checkingId = serviceId

@@ -1,0 +1,3 @@
+ALTER TABLE domains
+  MODIFY COLUMN registrar_name VARCHAR(255) NULL,
+  MODIFY COLUMN dns_provider_name VARCHAR(500) NULL;

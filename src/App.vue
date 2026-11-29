@@ -2,11 +2,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Bell, Close, Folder, Grid, House, Moon, Setting, Sunny, WarningFilled, Link, AlarmClock } from '@element-plus/icons-vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from './stores/auth'
 import { useServicesStore } from './stores/services'
 import { useSettingsStore } from './stores/settings'
 
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const servicesStore = useServicesStore()
 const settingsStore = useSettingsStore()
 
@@ -35,7 +37,14 @@ const notices = computed(() => servicesStore.services.flatMap((service) => {
     items.push({ key: `${service.id}-version`, type: 'warning', icon: Bell, title: `${service.name} 有新版本`, text: `可更新至 ${service.remote_version || '最新版本'}` })
   }
   if (noticeSettings.docker && service.docker_enabled && [2, 3, 4].includes(service.docker_status)) {
-    items.push({ key: `${service.id}-docker`, type: 'danger', icon: WarningFilled, title: `${service.name} Docker 异常`, text: service.docker_health || '请检查容器运行状态' })
+    const dockerStatusText = { 2: '已停止', 3: '已退出', 4: '不健康' }[service.docker_status] || '异常'
+    const parts = [
+      service.docker_name ? `容器 ${service.docker_name}` : '容器',
+      dockerStatusText,
+      service.docker_health ? `(${service.docker_health})` : '',
+      service.docker_restart_count > 0 ? `· 重启 ${service.docker_restart_count} 次` : ''
+    ].filter(Boolean)
+    items.push({ key: `${service.id}-docker`, type: 'danger', icon: WarningFilled, title: `${service.name} Docker 异常`, text: parts.join(' ') })
   }
   return items
 }).filter((notice) => !dismissedNotices.value.has(notice.key)))
@@ -60,7 +69,16 @@ watch(dark, (value) => {
   document.documentElement.classList.toggle('homelab-light', !value)
 }, { immediate: true })
 
+function handleUnauthorized() {
+  servicesStore.stopAutoCheck()
+  authStore.setUnauthenticated()
+  if (route.path !== '/login') {
+    router.replace({ path: '/login', query: { redirect: route.fullPath } })
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener('homelab-unauthorized', handleUnauthorized)
   await settingsStore.fetchSettings()
   if (!isLoginPage.value) {
     await servicesStore.fetchServices()
@@ -69,6 +87,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('homelab-unauthorized', handleUnauthorized)
   servicesStore.stopAutoCheck()
 })
 

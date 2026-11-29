@@ -8,6 +8,9 @@ async function request(path, options = {}) {
   })
   if (response.status === 204) return null
   const body = await response.json().catch(() => ({}))
+  if (response.status === 401 && path !== '/auth/me' && path !== '/auth/login') {
+    window.dispatchEvent(new CustomEvent('homelab-unauthorized'))
+  }
   if (!response.ok) throw new Error(body.message || 'Request failed')
   return body
 }
@@ -33,11 +36,16 @@ export const settingsApi = {
 export const serviceApi = {
   list: () => request('/services'),
   refresh: () => request('/services/refresh', { method: 'POST' }),
+  refreshOne: (id) => request(`/services/${id}/refresh`, { method: 'POST' }),
   create: (service) => request('/services', { method: 'POST', body: JSON.stringify(service) }),
   update: (id, service) => request(`/services/${id}`, { method: 'PUT', body: JSON.stringify(service) }),
   reorder: (ids) => request('/services/reorder', { method: 'POST', body: JSON.stringify({ ids }) }),
   checkVersion: (id) => request(`/services/${id}/check-version`, { method: 'POST' }),
   remove: (id) => request(`/services/${id}`, { method: 'DELETE' })
+}
+
+export const dockerApi = {
+  containers: () => request('/docker/containers')
 }
 
 export const domainApi = {
